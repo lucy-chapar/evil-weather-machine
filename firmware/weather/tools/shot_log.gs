@@ -1,3 +1,4 @@
+/** @OnlyCurrentDoc */
 /**
  * Shot log for the Evil Weather Machine.
  *
