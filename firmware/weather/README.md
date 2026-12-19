@@ -35,6 +35,38 @@ setting it down doesn't count (`SHAKE_*` in config.h). Dates use internet time a
 timezone from the weather service. If WiFi drops while the toy is on, it keeps counting; after a
 power cycle it needs internet time again, because the ESP32 has no battery-backed clock.
 
+### Shot log (Google Sheet)
+
+The toy can add a row to a Google Sheet every time it's shaken and every time it's switched on, so
+there's a record of when each shot was actually taken that doesn't depend on the toy's memory. One
+row per event, one column per field: the time, the local date, `shake` or `power_on`, whether the
+shake recorded the shot, the shot state at that moment (`due`, `missed`, `not_due`, or
+`date_unknown` before the toy had internet time), the scheduled shot date and side, and the latest
+shot the toy had recorded. Shakes that didn't record anything are logged too, as are power-ons (with
+the state the toy showed once it knew the date), which shows when it was unplugged and whether it
+came back up red. A Summary tab shows the last recorded shot and the next scheduled one.
+
+Events wait in the toy's flash until the sheet confirms them, so nothing is lost while WiFi is down
+or the toy is unplugged; they arrive late, and `received_at` shows when. A shake before the toy has
+internet time gets its time once the clock is set, unless the toy is switched off first, in which
+case it's logged with no time.
+
+Setup, once:
+
+1. In the Google account that should own it, make a new Google Sheet.
+2. **Extensions > Apps Script**. Replace the code with [tools/shot_log.gs](tools/shot_log.gs) and
+   change `TOKEN` at the top to something long and random.
+3. Choose `setup` in the function menu and click **Run**. Allow the access it asks for. This makes
+   the Log and Summary tabs.
+4. **Deploy > New deployment**, type **Web app**, execute as **Me**, who has access **Anyone**.
+   Copy the web app URL. (Anyone with the URL and token can add rows; nobody can read the sheet.)
+5. Copy `sheet_log.example.ini` to `sheet_log.ini` (not committed) and put in the URL and token.
+6. Reflash (`pio run -e ota -t upload`). The toy logs a `power_on` row within a minute or so.
+
+Set the sheet's timezone (**File > Settings**) to yours so `event_time` reads right; `local_date`
+and `local_time` always use the toy's local time. If the Apps Script code changes later, use
+**Deploy > Manage deployments > Edit > New version** so the URL stays the same.
+
 ## Build and flash
 
 Needs [PlatformIO](https://platformio.org/). First set an over-the-air update password: copy

@@ -20,3 +20,6 @@ __pycache__/
 
 # Firmware OTA password
 /firmware/weather/ota_password.ini
+
+# Firmware Google Sheet log URL and token
+/firmware/weather/sheet_log.ini

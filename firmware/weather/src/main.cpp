@@ -562,6 +562,197 @@ static bool shaken() {
 }
 
 // ---------------------------------------------------------------------------
+// Shot log (Google Sheet)
+// ---------------------------------------------------------------------------
+
+// Every shake and every power-on is sent to a Google Sheet through an Apps
+// Script web app (tools/shot_log.gs), one row per event.  Events wait in flash
+// until they're delivered, so they survive WiFi outages and power cuts.  An
+// event from before the clock is set gets its time once the clock is known,
+// unless the toy restarts first; then it's sent with no time.  Off when
+// SHEET_LOG_URL is empty (set it in sheet_log.ini, see sheet_log.example.ini).
+
+#ifndef SHEET_LOG_URL
+#define SHEET_LOG_URL ""
+#endif
+#ifndef SHEET_LOG_TOKEN
+#define SHEET_LOG_TOKEN ""
+#endif
+
+struct LogEvent {
+  uint32_t epoch;        // UTC seconds; 0 while unknown
+  uint32_t uptimeMs;     // millis() when it happened
+  uint16_t boot;         // power-on count
+  uint16_t seq;          // event number within that power-on
+  int32_t utcOffset;     // seconds; INT32_MIN if unknown
+  int32_t scheduledDay;  // latest scheduled shot day then; INT32_MIN if unknown
+  int32_t doneDay;       // latest shot recorded as taken, after the event
+  char kind;             // 'B' power-on, 'S' shake
+  char state;            // 'D' due, 'M' missed, 'N' not due, '?' date unknown
+  char side;             // side of the scheduled shot
+  bool recorded;         // this shake recorded the shot
+};
+
+static const int LOG_MAX = 40;  // oldest are dropped past this
+static LogEvent logQueue[LOG_MAX];
+static int logCount = 0;
+static uint16_t bootCount = 0;
+static uint16_t logSeq = 0;
+static bool bootLogged = false;
+static uint32_t nextLogMs = 0;
+static uint32_t logBackoffMs = 0;
+
+static bool sheetLogOn() { return strlen(SHEET_LOG_URL) > 0; }
+
+static void saveLogQueue() {
+  if (logCount) prefs.putBytes("logq", logQueue, logCount * sizeof(LogEvent));
+  else prefs.remove("logq");
+}
+
+static void setupLog() {
+  bootCount = prefs.getUShort("boots", 0) + 1;
+  prefs.putUShort("boots", bootCount);
+  size_t len = prefs.getBytesLength("logq");
+  if (len % sizeof(LogEvent) == 0 && len <= sizeof(logQueue)) {
+    logCount = len / sizeof(LogEvent);
+    if (logCount) prefs.getBytes("logq", logQueue, len);
+  } else {
+    prefs.remove("logq");  // layout changed
+  }
+  Serial.printf("Power-on %u, %d log events waiting\n", bootCount, logCount);
+}
+
+// Calendar date for a day number (inverse of daysFromCivil).
+static String dateOf(int32_t z) {
+  if (z == INT32_MIN) return "";
+  z += 719468;
+  int32_t era = (z >= 0 ? z : z - 146096) / 146097;
+  int32_t doe = z - era * 146097;
+  int32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  int32_t mp = (5 * doy + 2) / 153;
+  int d = doy - (153 * mp + 2) / 5 + 1;
+  int m = mp < 10 ? mp + 3 : mp - 9;
+  int y = yoe + era * 400 + (m <= 2);
+  char buf[11];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
+  return buf;
+}
+
+static bool clockSet() { return time(nullptr) >= 1700000000; }
+
+static void logEvent(char kind, bool recorded) {
+  if (!sheetLogOn()) return;
+  LogEvent e = {};
+  e.uptimeMs = millis();
+  e.boot = bootCount;
+  e.seq = ++logSeq;
+  e.kind = kind;
+  e.recorded = recorded;
+  e.doneDay = doneShotDay;
+  int32_t today;
+  if (localDay(today)) {
+    e.epoch = time(nullptr);
+    e.utcOffset = prefs.getInt("utcoff", INT32_MIN);
+    e.scheduledDay = today < FIRST_SHOT_DAY ? INT32_MIN : scheduledShot(today);
+    e.side = e.scheduledDay == INT32_MIN ? ' ' : sideOf(e.scheduledDay);
+    // A shake that recorded the shot is logged after recording it; the state is from before.
+    e.state = recorded ? (today == e.scheduledDay ? 'D' : 'M')
+                       : "NDM"[shotState()];
+  } else {
+    e.epoch = 0;
+    e.utcOffset = INT32_MIN;
+    e.scheduledDay = INT32_MIN;
+    e.side = ' ';
+    e.state = '?';
+  }
+  if (kind == 'B' && e.epoch) e.epoch -= e.uptimeMs / 1000;  // the time it was switched on
+  if (logCount == LOG_MAX) {
+    memmove(logQueue, logQueue + 1, (LOG_MAX - 1) * sizeof(LogEvent));
+    logCount--;
+  }
+  logQueue[logCount++] = e;
+  saveLogQueue();
+  Serial.printf("Logged %c (state %c, recorded %d), %d waiting\n", kind, e.state, recorded, logCount);
+  nextLogMs = millis();  // try to send it now
+  logBackoffMs = 0;
+}
+
+// Events from this power-on that happened before the clock was set get their
+// time now.
+static void fillLogTimes() {
+  if (!clockSet()) return;
+  bool changed = false;
+  for (int i = 0; i < logCount; i++) {
+    LogEvent& e = logQueue[i];
+    if (e.epoch || e.boot != bootCount) continue;
+    e.epoch = time(nullptr) - (millis() - e.uptimeMs) / 1000;
+    e.utcOffset = prefs.getInt("utcoff", INT32_MIN);
+    changed = true;
+  }
+  if (changed) saveLogQueue();
+}
+
+static bool sendLogEvent(const LogEvent& e) {
+  static const char* const STATES[] = {"due", "missed", "not_due", "date_unknown"};
+  JsonDocument doc;
+  doc["token"] = SHEET_LOG_TOKEN;
+  doc["event_id"] = String(e.boot) + "-" + String(e.seq);
+  doc["event"] = e.kind == 'B' ? "power_on" : "shake";
+  if (e.epoch) doc["epoch"] = e.epoch;
+  if (e.utcOffset != INT32_MIN) doc["utc_offset_s"] = e.utcOffset;
+  doc["shot_state"] = STATES[e.state == 'D' ? 0 : e.state == 'M' ? 1 : e.state == 'N' ? 2 : 3];
+  if (e.kind == 'S') doc["shot_recorded"] = e.recorded;
+  doc["scheduled_shot_date"] = dateOf(e.scheduledDay);
+  if (e.side != ' ') doc["scheduled_side"] = String(e.side);
+  doc["last_recorded_shot_date"] = dateOf(e.doneDay);
+  doc["power_on"] = e.boot;
+  doc["uptime_s"] = e.uptimeMs / 1000;
+  doc["firmware"] = __DATE__ " " __TIME__;
+  String body;
+  serializeJson(doc, body);
+
+  HTTPClient http;
+  WiFiClientSecure secure;
+  secure.setInsecure();  // no certificate bundle on the device
+  http.setTimeout(15000);
+  // Apps Script answers a POST with a redirect to the result; follow it with a GET.
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  if (!http.begin(secure, SHEET_LOG_URL)) return false;
+  http.addHeader("Content-Type", "application/json");
+  int status = http.POST(body);
+  String reply = status > 0 ? http.getString() : "";
+  http.end();
+  reply.trim();
+  Serial.printf("Shot log %s -> %d %s\n", doc["event_id"].as<const char*>(), status, reply.c_str());
+  return status == HTTP_CODE_OK && (reply == "ok" || reply == "duplicate");
+}
+
+// Sends the oldest waiting event, one per call, backing off after failures.
+static void sendLog() {
+  if (!sheetLogOn()) return;
+  if (!bootLogged && clockSet() && prefs.getInt("utcoff", INT32_MIN) != INT32_MIN) {
+    bootLogged = true;  // logged once the date is known, so it shows the state at power-on
+    logEvent('B', false);
+  }
+  if (logCount == 0 || WiFi.status() != WL_CONNECTED || (int32_t)(millis() - nextLogMs) < 0) return;
+  fillLogTimes();
+  // Wait for the clock (up to 10 minutes) so this power-on's events get their time.
+  const LogEvent& e = logQueue[0];
+  if (!e.epoch && e.boot == bootCount && millis() < 600000) return;
+  if (sendLogEvent(e)) {
+    memmove(logQueue, logQueue + 1, (logCount - 1) * sizeof(LogEvent));
+    logCount--;
+    saveLogQueue();
+    logBackoffMs = 0;
+    nextLogMs = millis() + 1000;
+  } else {
+    logBackoffMs = logBackoffMs == 0 ? 60000 : logBackoffMs >= 900000 ? 1800000 : logBackoffMs * 2;
+    nextLogMs = millis() + logBackoffMs;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Screens and button
 // ---------------------------------------------------------------------------
 
@@ -859,6 +1050,7 @@ void setup() {
   strip.setBrightness(BRIGHTNESS[brightnessStep]);
   loadShots();
   setupShake();
+  setupLog();
 
 #ifdef DEMO_MODE
   orientationTest();
@@ -905,9 +1097,20 @@ void loop() {
   // Don't show old weather as if it were current.
   if (forecast.valid && millis() - forecast.fetchedMs > STALE_HOURS * 3600000UL) forecast.valid = false;
 
-  // Shaking the toy when a shot is due or missed records it as taken.
+  sendLog();
+
+  // Shaking the toy when a shot is due or missed records it as taken.  Every
+  // shake is logged, whether it recorded a shot or not.
   ShotState shot = shotState();
-  if (shot != SHOT_NONE && shaken() && recordShot()) {
+  bool recorded = false;
+  static uint32_t lastShakeMs = 0;
+  if (shaken()) {
+    recorded = shot != SHOT_NONE && recordShot();
+    // One long shake counts as one: later jolts within SHAKE_LOG_GAP_MS aren't logged.
+    if (recorded || lastShakeMs == 0 || now - lastShakeMs > SHAKE_LOG_GAP_MS) logEvent('S', recorded);
+    lastShakeMs = now;
+  }
+  if (recorded) {
     for (uint32_t i = 0; i <= 8; i++) {
       drawShotTaken(i);
       delay(90);

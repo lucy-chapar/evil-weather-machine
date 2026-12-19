@@ -75,3 +75,11 @@
 #define SHAKE_G 2.0
 #define SHAKE_JOLTS 4
 #define SHAKE_WINDOW_MS 1500
+// Shakes this close together are logged as one (see the shot log below).
+#define SHAKE_LOG_GAP_MS 10000
+
+// ---- Shot log -------------------------------------------------------------------
+// Every shake and power-on is added to a Google Sheet when SHEET_LOG_URL is set.
+// The URL and token live in sheet_log.ini (not committed; see
+// sheet_log.example.ini and tools/shot_log.gs).
+
