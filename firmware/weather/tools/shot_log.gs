@@ -141,12 +141,31 @@ function setup() {
     ['Schedule: first shot', '=DATE(2026, 11, 2)'],
     ['Schedule: first side', 'R'],
     ['Schedule: every (days)', 3],
+    ['', ''],
+    ['Missed shots (since logging)', '=COUNTIF(F2:F, "MISSED")'],
   ];
   s.getRange(1, 1, rows.length, 2).setValues(rows);
   s.getRange('B1').setNumberFormat('ddd yyyy-mm-dd hh:mm');
+  s.getRange('B2').setNumberFormat('ddd yyyy-mm-dd');
   s.getRange('B3:B4').setNumberFormat('ddd yyyy-mm-dd hh:mm');
   s.getRange('B5:B6').setNumberFormat('ddd yyyy-mm-dd');
   s.getRange('B9').setNumberFormat('ddd yyyy-mm-dd');
-  s.getRange('A1:A11').setFontWeight('bold');
+  s.getRange('A1:A13').setFontWeight('bold');
+  // Every scheduled shot, newest first: taken (a shake recorded it), MISSED, due
+  // today, or before logging began.
+  s.getRange('D1:F1').setValues([['Shot date', 'Side', 'Status']]).setFontWeight('bold');
+  s.getRange('D2').setFormula(
+      `=LET(first, B9, every, B11, n, FLOOR((TODAY()-first)/every)+1, d, SEQUENCE(n, 1, first, every), ` +
+      `start, INT(MIN(FILTER(${L}!A2:A, ${L}!A2:A<>""))), ` +
+      `side, MAP(d, LAMBDA(x, IF(MOD(ROUND((x-first)/every), 2)=0, B10, IF(B10="R", "L", "R")))), ` +
+      `status, MAP(d, LAMBDA(x, LET(k, TEXT(x, "yyyy-mm-dd"), ` +
+      `IF(SUMPRODUCT((TEXT(${L}!G2:G, "yyyy-mm-dd")=k)*(${L}!E2:E=TRUE))>0, "taken", ` +
+      `IF(SUMPRODUCT((TEXT(${L}!G2:G, "yyyy-mm-dd")=k)*(${L}!F2:F="missed"))>0, "MISSED", ` +
+      `IF(x=TODAY(), "due today", IF(x<start, "before logging", "MISSED"))))))), ` +
+      `SORT(HSTACK(d, side, status), 1, FALSE))`);
+  s.getRange('D2:D200').setNumberFormat('ddd yyyy-mm-dd');
+  s.setConditionalFormatRules([SpreadsheetApp.newConditionalFormatRule()
+      .whenFormulaSatisfied('=$F2="MISSED"').setBackground('#f5cccc').setBold(true)
+      .setRanges([s.getRange('D2:F200')]).build()]);
   s.autoResizeColumns(1, 2);
 }
