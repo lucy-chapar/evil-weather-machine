@@ -8,7 +8,8 @@
  * Put the web app URL and the same token in firmware/weather/sheet_log.ini and
  * reflash the toy.  See firmware/weather/README.md, "Shot log".
  *
- * The toy POSTs one JSON object per event: every shake, and every power-on.
+ * The toy POSTs one JSON object per event: every shake, every power-on, and
+ * every change of shot state (due, missed, cleared).
  * Each becomes one row of the Log tab (one row per event, one column per
  * field).  The Summary tab works out the last shot and the next one from it.
  */
@@ -24,7 +25,7 @@ const COLUMNS = [
   'event_time',               // A  when it happened, as a date-time (sheet timezone)
   'local_date',               // B  the toy's local date, YYYY-MM-DD
   'local_time',               // C  the toy's local time, HH:MM:SS
-  'event',                    // D  shake | power_on
+  'event',                    // D  shake | power_on | shot_state_change
   'shot_recorded',            // E  TRUE if this shake recorded the scheduled shot as taken
   'shot_state',               // F  due | missed | not_due | date_unknown, at the time
   'scheduled_shot_date',      // G  latest scheduled shot day then
@@ -33,7 +34,7 @@ const COLUMNS = [
   'power_on',                 // J  power-on count since this firmware feature was flashed
   'uptime_s',                 // K  seconds since power-on
   'received_at',              // L  when the sheet got it (later if the toy was offline)
-  'event_id',                 // M  power_on-sequence, unique
+  'event_id',                 // M  p<power-on>e<sequence>, unique
   'firmware',                 // N  build date of the firmware
 ];
 
@@ -54,8 +55,8 @@ function doPost(e) {
     const last = sheet.getLastRow();
     if (last > 1) {
       const start = Math.max(2, last - 199);
-      const ids = sheet.getRange(start, 13, last - start + 1, 1).getValues().flat();
-      if (ids.indexOf(data.event_id) !== -1) return reply('duplicate');
+      const ids = sheet.getRange(start, 13, last - start + 1, 1).getDisplayValues().flat();
+      if (ids.indexOf(String(data.event_id)) !== -1) return reply('duplicate');
     }
 
     let when = '', localDate = '', localTime = '';
@@ -111,6 +112,7 @@ function logSheet() {
     sheet.getRange('B:C').setNumberFormat('@');
     sheet.getRange('G:G').setNumberFormat('@');
     sheet.getRange('I:I').setNumberFormat('@');
+    sheet.getRange('M:M').setNumberFormat('@');
   }
   return sheet;
 }

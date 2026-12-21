@@ -565,7 +565,8 @@ static bool shaken() {
 // Shot log (Google Sheet)
 // ---------------------------------------------------------------------------
 
-// Every shake and every power-on is sent to a Google Sheet through an Apps
+// Every shake, every power-on and every change of shot state (a shot coming
+// due, being missed, or the next shot day clearing it) is sent to a Google Sheet through an Apps
 // Script web app (tools/shot_log.gs), one row per event.  Events wait in flash
 // until they're delivered, so they survive WiFi outages and power cuts.  An
 // event from before the clock is set gets its time once the clock is known,
@@ -587,7 +588,7 @@ struct LogEvent {
   int32_t utcOffset;     // seconds; INT32_MIN if unknown
   int32_t scheduledDay;  // latest scheduled shot day then; INT32_MIN if unknown
   int32_t doneDay;       // latest shot recorded as taken, after the event
-  char kind;             // 'B' power-on, 'S' shake
+  char kind;             // 'B' power-on, 'S' shake, 'C' shot state changed
   char state;            // 'D' due, 'M' missed, 'N' not due, '?' date unknown
   char side;             // side of the scheduled shot
   bool recorded;         // this shake recorded the shot
@@ -697,8 +698,8 @@ static bool sendLogEvent(const LogEvent& e) {
   static const char* const STATES[] = {"due", "missed", "not_due", "date_unknown"};
   JsonDocument doc;
   doc["token"] = SHEET_LOG_TOKEN;
-  doc["event_id"] = String(e.boot) + "-" + String(e.seq);
-  doc["event"] = e.kind == 'B' ? "power_on" : "shake";
+  doc["event_id"] = "p" + String(e.boot) + "e" + String(e.seq);  // not "1-1", which Sheets reads as a date
+  doc["event"] = e.kind == 'B' ? "power_on" : e.kind == 'C' ? "shot_state_change" : "shake";
   if (e.epoch) doc["epoch"] = e.epoch;
   if (e.utcOffset != INT32_MIN) doc["utc_offset_s"] = e.utcOffset;
   doc["shot_state"] = STATES[e.state == 'D' ? 0 : e.state == 'M' ? 1 : e.state == 'N' ? 2 : 3];
@@ -712,20 +713,42 @@ static bool sendLogEvent(const LogEvent& e) {
   String body;
   serializeJson(doc, body);
 
-  HTTPClient http;
-  WiFiClientSecure secure;
-  secure.setInsecure();  // no certificate bundle on the device
-  http.setTimeout(15000);
-  // Apps Script answers a POST with a redirect to the result; follow it with a GET.
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  if (!http.begin(secure, SHEET_LOG_URL)) return false;
-  http.addHeader("Content-Type", "application/json");
-  int status = http.POST(body);
-  String reply = status > 0 ? http.getString() : "";
-  http.end();
+  // Apps Script runs the script on the POST and answers with a redirect to the
+  // result.  The redirect itself means the row was written, so it counts as
+  // delivered; the result is fetched only to catch a wrong token.
+  String location, reply;
+  int status;
+  {
+    HTTPClient http;
+    WiFiClientSecure secure;
+    secure.setInsecure();  // no certificate bundle on the device
+    http.setTimeout(15000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    if (!http.begin(secure, SHEET_LOG_URL)) return false;
+    const char* keep[] = {"Location"};
+    http.collectHeaders(keep, 1);
+    http.addHeader("Content-Type", "application/json");
+    status = http.POST(body);
+    if (status == HTTP_CODE_OK) reply = http.getString();
+    location = http.header("Location");
+    http.end();
+  }
+  bool redirected = (status == HTTP_CODE_FOUND || status == HTTP_CODE_SEE_OTHER) && location.length();
+  if (redirected) httpGet(location, reply);
   reply.trim();
   Serial.printf("Shot log %s -> %d %s\n", doc["event_id"].as<const char*>(), status, reply.c_str());
-  return status == HTTP_CODE_OK && (reply == "ok" || reply == "duplicate");
+  if (reply.startsWith("bad")) return false;  // wrong token or garbled: keep it and retry later
+  return redirected || (status == HTTP_CODE_OK && (reply == "ok" || reply == "duplicate"));
+}
+
+// Logs a row when the shot state changes on its own: a shot day starting, the
+// day passing without a shake, or the next shot day clearing a missed shot.
+static int loggedShot = -1;  // state last seen, -1 until the date is known
+static void logShotChange(ShotState shot) {
+  int32_t today;
+  if (!bootLogged || !localDay(today)) return;  // power_on carries the first state
+  if (loggedShot >= 0 && shot != loggedShot) logEvent('C', false);
+  loggedShot = shot;
 }
 
 // Sends the oldest waiting event, one per call, backing off after failures.
@@ -1102,6 +1125,7 @@ void loop() {
   // Shaking the toy when a shot is due or missed records it as taken.  Every
   // shake is logged, whether it recorded a shot or not.
   ShotState shot = shotState();
+  logShotChange(shot);
   bool recorded = false;
   static uint32_t lastShakeMs = 0;
   if (shaken()) {
@@ -1111,6 +1135,7 @@ void loop() {
     lastShakeMs = now;
   }
   if (recorded) {
+    loggedShot = SHOT_NONE;  // the shake row already says the shot was taken
     for (uint32_t i = 0; i <= 8; i++) {
       drawShotTaken(i);
       delay(90);

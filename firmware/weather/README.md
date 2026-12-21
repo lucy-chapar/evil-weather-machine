@@ -37,9 +37,12 @@ power cycle it needs internet time again, because the ESP32 has no battery-backe
 
 ### Shot log (Google Sheet)
 
-The toy can add a row to a Google Sheet every time it's shaken and every time it's switched on, so
+The toy can add a row to a Google Sheet every time it's shaken, every time it's switched on, and
+every time the shot state changes on its own (a shot day starting, a shot being missed, the next
+shot day clearing a missed one), so
 there's a record of when each shot was actually taken that doesn't depend on the toy's memory. One
-row per event, one column per field: the time, the local date, `shake` or `power_on`, whether the
+row per event, one column per field: the time, the local date, `shake`, `power_on` or
+`shot_state_change`, whether the
 shake recorded the shot, the shot state at that moment (`due`, `missed`, `not_due`, or
 `date_unknown` before the toy had internet time), the scheduled shot date and side, and the latest
 shot the toy had recorded. Shakes that didn't record anything are logged too, as are power-ons (with
